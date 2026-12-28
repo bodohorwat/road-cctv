@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>도로 CCTV 지도</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#fff;--fg:#17251f;--bar:#00684a;--line:#d5ded9;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#14201b;--fg:#e8f0ec;--bar:#0b4d39;--line:#31433b;color-scheme:dark}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--fg);font:16px/1.5 -apple-system,"Apple SD Gothic Neo",sans-serif}
+header{background:var(--bar);color:#fff;padding:calc(env(safe-area-inset-top) + 8px) 12px 8px;display:flex;gap:8px;align-items:center}
+header b{flex:1}
+button{font:inherit;padding:8px 12px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+#map{flex:1;min-height:0}
+#msg{padding:6px 12px;border-top:1px solid var(--line);font-size:14px}
+#view{padding:8px 12px calc(env(safe-area-inset-bottom) + 8px);border-top:1px solid var(--line)}
+#view[hidden]{display:none}
+video{width:100%;max-height:34vh;background:#000}
+.row{display:flex;gap:8px;align-items:center;justify-content:space-between}
+a{color:inherit}
+</style>
+</head>
+<body>
+<header><b>도로 CCTV</b><button id="find">이 화면 검색</button><button id="me">내 위치</button><button id="key">키</button></header>
+<div id="map"></div>
+<div id="msg" role="status">‘키’를 눌러 ITS 인증키를 넣은 뒤 ‘이 화면 검색’을 누르세요.</div>
+<div id="view" hidden>
+  <div class="row"><b id="name"></b><button id="close">닫기</button></div>
+  <video id="video" controls autoplay muted playsinline></video>
+  <a id="direct" target="_blank" rel="noopener">영상이 안 나오면 새 창에서 열기</a>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.15/hls.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $('msg').textContent = t;
+const store = {
+  get(){ try { return localStorage.getItem('itsKey') || ''; } catch { return ''; } },
+  set(v){ try { localStorage.setItem('itsKey', v); } catch {} }
+};
+let apiKey = store.get(), hls;
+const map = L.map('map').setView([34.89, 128.62], 12);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution:'© OpenStreetMap'}).addTo(map);
+const layer = L.layerGroup().addTo(map);
+
+$('key').onclick = () => {
+  const v = prompt('ITS 오픈API 인증키', apiKey);
+  if (v !== null) { apiKey = v.trim(); store.set(apiKey); }
+};
+$('me').onclick = () => map.locate({setView:true, maxZoom:13});
+map.on('locationerror', () => say('위치를 가져오지 못했습니다. 지도를 직접 움직이세요.'));
+
+async function load(type, box){
+  const q = new URLSearchParams({apiKey, type, cctvType:4, getType:'json', ...box});
+  const res = await fetch('https://openapi.its.go.kr:9443/cctvInfo?' + q);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const json = await res.json();
+  if (!json.response) throw new Error('인증키 또는 응답 형식 확인 필요');
+  return [].concat(json.response.data || []);
+}
+
+$('find').onclick = async () => {
+  if (!apiKey) return say('먼저 ‘키’를 눌러 인증키를 넣으세요.');
+  const b = map.getBounds();
+  const box = {minX:b.getWest(), maxX:b.getEast(), minY:b.getSouth(), maxY:b.getNorth()};
+  say('검색 중…');
+  const results = await Promise.allSettled([load('its', box), load('ex', box)]);
+  const list = results.flatMap(r => r.value || []);
+  layer.clearLayers();
+  list.forEach(c => L.circleMarker([+c.coordy, +c.coordx], {radius:9, color:'#fff', fillColor:'#00684a', fillOpacity:1})
+    .on('click', () => play(c)).addTo(layer));
+  const failed = results.find(r => r.status === 'rejected');
+  if (list.length) say(`CCTV ${list.length}곳. 점을 누르면 영상이 나옵니다.` + (failed ? ' (일부 도로 조회 실패)' : ''));
+  else if (failed) say('조회 실패: ' + failed.reason.message);
+  else say('이 화면에는 CCTV가 없습니다. 지도를 넓히세요.');
+};
+
+function stop(){
+  if (hls) { hls.destroy(); hls = null; }
+  const v = $('video'); v.removeAttribute('src'); v.load();
+}
+function play(c){
+  stop();
+  const v = $('video');
+  $('view').hidden = false;
+  $('name').textContent = c.cctvname;
+  $('direct').href = c.cctvurl;
+  if (v.canPlayType('application/vnd.apple.mpegurl')) v.src = c.cctvurl;
+  else if (window.Hls && Hls.isSupported()) { hls = new Hls(); hls.loadSource(c.cctvurl); hls.attachMedia(v); }
+  else v.src = c.cctvurl;
+  v.play().catch(() => {});
+  map.invalidateSize();
+}
+$('close').onclick = () => { stop(); $('view').hidden = true; map.invalidateSize(); };
+</script>
+</body>
+</html>
